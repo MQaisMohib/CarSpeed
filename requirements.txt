@@ -1,0 +1,8 @@
+flask>=3.0.0
+opencv-python>=4.9.0
+ultralytics>=8.2.0
+lap>=0.5.12
+easyocr>=1.7.1
+numpy>=1.26.0
+python-dotenv>=1.0.1
+pytest>=8.0.0

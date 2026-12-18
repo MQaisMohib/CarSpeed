@@ -1,0 +1,356 @@
+"""Background processing pipeline coordinating video, detection, OCR, and speed."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import cv2
+import numpy as np
+
+from config import Config, parse_source
+from core.detector import VehicleAndPlateDetector, VehicleDetection
+from core.ocr_reader import STATE_LOOKING, PlateOCRReader
+from core.speed_estimator import SpeedEstimator
+from core.video_source import VideoSource
+
+logger = logging.getLogger(__name__)
+
+TYPE_COLORS = {
+    "car": (56, 189, 248),
+    "motorcycle": (250, 204, 21),
+    "bus": (168, 85, 247),
+    "truck": (249, 115, 22),
+}
+
+
+@dataclass
+class TrackedVehicleRecord:
+    track_id: int
+    type: str
+    speed_kmh: float
+    speed_exact: bool
+    speed_display: str
+    plate_text: str
+    plate_state: str
+    plate_found: bool
+    plate_confidence: float
+    plate_image: Optional[str]
+    confidence: float
+    first_seen: float
+    last_seen: float
+
+
+class TrafficPipeline:
+    """Runs CV inference in a background thread and serves thread-safe state."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.use_gpu = config.resolve_gpu()
+
+        self.config.plates_dir.mkdir(parents=True, exist_ok=True)
+        self.config.ocr_model_dir.mkdir(parents=True, exist_ok=True)
+
+        self.video = VideoSource(
+            source=config.video_source,
+            loop_video=config.loop_video,
+            target_width=config.process_width,
+            demo_path=config.demo_path,
+            demo_url=config.demo_url,
+        )
+        self.detector = VehicleAndPlateDetector(
+            vehicle_model_path=config.vehicle_model,
+            plate_model_path=config.plate_model,
+            conf_threshold=config.conf_threshold,
+            plate_conf_threshold=config.plate_conf_threshold,
+            imgsz=config.imgsz,
+            use_gpu=self.use_gpu,
+        )
+        self.ocr = PlateOCRReader(
+            languages=config.ocr_languages,
+            use_gpu=self.use_gpu,
+            model_storage_directory=str(self.config.ocr_model_dir),
+        )
+        self.speed = SpeedEstimator(
+            calibration_file=config.calibration_file,
+            line_a=config.line_a,
+            line_b=config.line_b,
+            line_distance_m=config.line_distance_m,
+            meters_per_pixel=config.meters_per_pixel,
+        )
+
+        self._lock = threading.Lock()
+        self._vehicles: Dict[int, TrackedVehicleRecord] = {}
+        self._latest_jpeg: Optional[bytes] = None
+        self._last_detections: List[VehicleDetection] = []
+        self._frame_size: Tuple[int, int] = (1280, 720)
+        self._fps: float = 0.0
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> bool:
+        if not self.video.start():
+            logger.warning("Video source failed to open at startup: %s", self.config.video_source)
+        self._running = True
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._running = False
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        self.video.stop()
+
+    def switch_source(self, raw_source: Union[int, str]) -> bool:
+        parsed = parse_source(str(raw_source)) if not isinstance(raw_source, int) else raw_source
+        self.config.video_source = parsed
+        self.reset()
+        return self.video.switch_source(parsed)
+
+    def _run_loop(self) -> None:
+        last_processed_id = 0
+        fps_counter = 0
+        fps_t0 = time.monotonic()
+
+        while self._running:
+            frame_id, frame = self.video.read()
+            if frame is None or frame_id == last_processed_id:
+                time.sleep(0.01)
+                continue
+
+            last_processed_id = frame_id
+            now = time.time()
+            h, w = frame.shape[:2]
+
+            run_inference = (frame_id % self.config.frame_skip) == 0
+            if run_inference:
+                detections = self.detector.detect_and_track(frame)
+                self._process_detections(frame, detections, h, now)
+                self._last_detections = detections
+            else:
+                detections = self._last_detections
+
+            annotated = self._annotate_frame(frame, detections)
+            ok, buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 82])
+            if ok:
+                with self._lock:
+                    self._latest_jpeg = buf.tobytes()
+                    self._frame_size = (w, h)
+
+            fps_counter += 1
+            elapsed = time.monotonic() - fps_t0
+            if elapsed >= 1.0:
+                with self._lock:
+                    self._fps = round(fps_counter / elapsed, 1)
+                fps_counter = 0
+                fps_t0 = time.monotonic()
+                self._cleanup_old_records(now)
+
+    def _process_detections(
+        self,
+        frame: np.ndarray,
+        detections: List[VehicleDetection],
+        frame_height: int,
+        now: float,
+    ) -> None:
+        for det in detections:
+            spd = self.speed.update(
+                det.track_id, det.vehicle_type, det.bbox, frame_height, now
+            )
+
+            plate_text = ""
+            plate_conf = 0.0
+            plate_state = STATE_LOOKING
+            plate_found = False
+            plate_img_name: Optional[str] = None
+
+            if det.plate_bbox is not None:
+                px1, py1, px2, py2 = det.plate_bbox
+                plate_crop = frame[py1:py2, px1:px2]
+                if plate_crop.size > 0:
+                    plate_found = True
+                    plate_text, plate_conf, plate_state, is_sharper = self.ocr.read_plate(
+                        det.track_id, plate_crop
+                    )
+                    filename = f"plate_{det.track_id}.jpg"
+                    dest = self.config.plates_dir / filename
+                    if is_sharper or not dest.exists():
+                        cv2.imwrite(str(dest), plate_crop)
+                    plate_img_name = filename
+
+            with self._lock:
+                existing = self._vehicles.get(det.track_id)
+                if existing is None:
+                    self._vehicles[det.track_id] = TrackedVehicleRecord(
+                        track_id=det.track_id,
+                        type=det.vehicle_type,
+                        speed_kmh=spd.speed_kmh,
+                        speed_exact=spd.is_exact,
+                        speed_display=spd.display,
+                        plate_text=plate_text,
+                        plate_state=plate_state,
+                        plate_found=plate_found,
+                        plate_confidence=round(plate_conf, 2),
+                        plate_image=plate_img_name,
+                        confidence=round(det.confidence, 2),
+                        first_seen=now,
+                        last_seen=now,
+                    )
+                else:
+                    existing.type = det.vehicle_type
+                    existing.speed_kmh = spd.speed_kmh
+                    existing.speed_exact = spd.is_exact
+                    existing.speed_display = spd.display
+                    if plate_found:
+                        existing.plate_found = True
+                        existing.plate_state = plate_state
+                        existing.plate_text = plate_text
+                        existing.plate_confidence = round(plate_conf, 2)
+                        if plate_img_name:
+                            existing.plate_image = plate_img_name
+                    existing.confidence = round(det.confidence, 2)
+                    existing.last_seen = now
+
+    def _annotate_frame(
+        self, frame: np.ndarray, detections: List[VehicleDetection]
+    ) -> np.ndarray:
+        canvas = frame.copy()
+        h, w = canvas.shape[:2]
+
+        cal = self.speed.calibration
+        ya = int(round(cal.line_a * h))
+        yb = int(round(cal.line_b * h))
+        cv2.line(canvas, (0, ya), (w, ya), (34, 197, 94), 1, cv2.LINE_AA)
+        cv2.line(canvas, (0, yb), (w, yb), (250, 204, 21), 1, cv2.LINE_AA)
+
+        with self._lock:
+            records_snapshot = dict(self._vehicles)
+
+        for det in detections:
+            x1, y1, x2, y2 = det.bbox
+            color = TYPE_COLORS.get(det.vehicle_type, (255, 255, 255))
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
+
+            rec = records_snapshot.get(det.track_id)
+            spd_label = rec.speed_display if rec else "0 km/h"
+            plate = rec.plate_text if (rec and rec.plate_state == "read") else ""
+
+            label_parts = [f"#{det.track_id} {det.vehicle_type}", spd_label]
+            if plate:
+                label_parts.append(plate)
+            label = " | ".join(label_parts)
+
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+            ly1 = max(0, y1 - th - 10)
+            cv2.rectangle(canvas, (x1, ly1), (x1 + tw + 10, y1), color, -1)
+            cv2.putText(
+                canvas,
+                label,
+                (x1 + 5, max(15, y1 - 5)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (15, 23, 42),
+                2,
+                cv2.LINE_AA,
+            )
+
+            if det.plate_bbox is not None:
+                px1, py1, px2, py2 = det.plate_bbox
+                cv2.rectangle(canvas, (px1, py1), (px2, py2), (34, 197, 94), 2)
+
+        return canvas
+
+    def _cleanup_old_records(self, now: float) -> None:
+        retention = self.config.plate_retention_seconds
+        max_hist = self.config.max_track_history
+        to_remove: List[int] = []
+
+        with self._lock:
+            if retention > 0:
+                for tid, rec in self._vehicles.items():
+                    if (now - rec.last_seen) > retention:
+                        to_remove.append(tid)
+
+            if len(self._vehicles) - len(to_remove) > max_hist:
+                remaining = [
+                    (tid, rec)
+                    for tid, rec in self._vehicles.items()
+                    if tid not in to_remove
+                ]
+                remaining.sort(key=lambda kv: kv[1].last_seen)
+                overflow = len(remaining) - max_hist
+                for tid, _ in remaining[:overflow]:
+                    to_remove.append(tid)
+
+            for tid in to_remove:
+                rec = self._vehicles.pop(tid, None)
+                if rec and rec.plate_image:
+                    p = self.config.plates_dir / rec.plate_image
+                    if p.exists():
+                        p.unlink(missing_ok=True)
+                self.ocr.drop_track(tid)
+                self.speed.drop_track(tid)
+
+    def get_latest_jpeg(self) -> Optional[bytes]:
+        with self._lock:
+            return self._latest_jpeg
+
+    def get_vehicles(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = sorted(
+                self._vehicles.values(), key=lambda r: r.last_seen, reverse=True
+            )
+            result = []
+            for item in items:
+                d = asdict(item)
+                d["plate_image_url"] = (
+                    f"/plates/{item.plate_image}?t={int(item.last_seen)}"
+                    if item.plate_image
+                    else None
+                )
+                result.append(d)
+            return result
+
+    def get_status(self) -> Dict[str, Any]:
+        with self._lock:
+            cal = self.speed.calibration
+            records = list(self._vehicles.values())
+            counters = {
+                "tracked": len(records),
+                "plates_found": sum(1 for r in records if r.plate_found),
+                "plates_read": sum(1 for r in records if r.plate_state == "read"),
+                "speeds": sum(1 for r in records if r.speed_kmh > 0),
+            }
+            return {
+                "mode": self.video.mode,
+                "source": str(self.config.video_source),
+                "source_status": self.video.status_message,
+                "fps": self._fps,
+                "gpu": self.use_gpu,
+                "counters": counters,
+                "frame_width": self._frame_size[0],
+                "frame_height": self._frame_size[1],
+                "calibration": {
+                    "line_a": cal.line_a,
+                    "line_b": cal.line_b,
+                    "line_distance_m": cal.line_distance_m,
+                    "meters_per_pixel": cal.meters_per_pixel,
+                },
+            }
+
+    def set_line_calibration(
+        self, line_a: float, line_b: float, line_distance_m: float
+    ) -> None:
+        self.speed.save_line_calibration(line_a, line_b, line_distance_m)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._vehicles.clear()
+        self.ocr.reset()
+        self.speed.reset_tracks()
+        for p in self.config.plates_dir.glob("plate_*.jpg"):
+            p.unlink(missing_ok=True)

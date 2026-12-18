@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CarSpeed — Vehicle Speed &amp; Plate Monitor</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="status-dot"></span>
+      <h1>CarSpeed</h1>
+      <span class="badge" id="source-badge">Connecting...</span>
+    </div>
+
+    <div class="counters">
+      <span class="counter">Tracked: <strong id="cnt-tracked">0</strong></span>
+      <span class="counter">Plates Found: <strong id="cnt-found">0</strong></span>
+      <span class="counter">Plates Read: <strong id="cnt-read">0</strong></span>
+      <span class="counter">Speeds: <strong id="cnt-speeds">0</strong></span>
+      <span class="counter">FPS: <strong id="fps-val">0.0</strong></span>
+    </div>
+
+    <div class="controls">
+      <div class="source-switch" role="group" aria-label="Video Source">
+        <button class="btn btn-switch active" id="btn-demo">Demo</button>
+        <button class="btn btn-switch" id="btn-camera">Camera</button>
+      </div>
+      <button class="btn btn-secondary" id="calibrate-btn">Calibrate Lines</button>
+      <button class="btn btn-danger" id="reset-btn">Reset</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="video-pane">
+      <div class="video-wrapper">
+        <img id="video-stream" src="{{ url_for('video_feed') }}" alt="Live Traffic Stream" />
+      </div>
+
+      <div id="cal-panel" class="cal-panel hidden">
+        <div class="cal-inputs">
+          <label>LINE_A (0-1): <input type="number" id="cal-line-a" value="0.45" step="0.05" min="0.05" max="0.95" /></label>
+          <label>LINE_B (0-1): <input type="number" id="cal-line-b" value="0.75" step="0.05" min="0.05" max="0.95" /></label>
+          <label>Distance (m): <input type="number" id="cal-dist" value="10.0" step="0.5" min="0.5" /></label>
+          <button class="btn btn-primary" id="cal-save">Save Lines</button>
+          <button class="btn btn-secondary" id="cal-cancel">Cancel</button>
+        </div>
+      </div>
+    </section>
+
+    <aside class="side-panel">
+      <div class="panel-header">
+        <h2>Detected Vehicles</h2>
+        <span class="sub">Live updates</span>
+      </div>
+      <div id="vehicle-list" class="vehicle-list">
+        <div class="empty-state">Waiting for vehicles...</div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
