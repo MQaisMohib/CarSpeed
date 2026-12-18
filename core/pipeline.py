@@ -14,7 +14,7 @@ import numpy as np
 
 from config import Config, parse_source, resolve_timezone
 from core.detector import VehicleAndPlateDetector, VehicleDetection
-from core.excel_export import build_excel_bytes
+from core.excel_export import LiveSheetSync, build_excel_bytes
 from core.ocr_reader import STATE_LOOKING, PlateOCRReader
 from core.video_source import VideoSource
 
@@ -75,9 +75,11 @@ class TrafficPipeline:
             vehicle_model_path=config.vehicle_model,
             plate_model_path=config.plate_model,
             conf_threshold=config.conf_threshold,
+            iou_threshold=config.iou_threshold,
             plate_conf_threshold=config.plate_conf_threshold,
             imgsz=config.imgsz,
             process_width=config.process_width,
+            roi_polygon=config.roi_polygon,
             use_gpu=self.use_gpu,
         )
         self.ocr = PlateOCRReader(
@@ -111,6 +113,14 @@ class TrafficPipeline:
         self._detection_thread: Optional[threading.Thread] = None
         self._ocr_thread: Optional[threading.Thread] = None
 
+        self.sheet_sync = LiveSheetSync(
+            xlsx_path=config.onedrive_xlsx_path,
+            get_records_fn=self._get_log_records_snapshot,
+            tz=self.tz,
+            tz_label=self.tz_label,
+            interval_seconds=5.0,
+        )
+
     def start(self) -> bool:
         if not self.video.start():
             logger.warning("Video source failed to open at startup: %s", self.config.video_source)
@@ -127,6 +137,7 @@ class TrafficPipeline:
         self._capture_thread.start()
         self._detection_thread.start()
         self._ocr_thread.start()
+        self.sheet_sync.start()
         return True
 
     def stop(self) -> None:
@@ -136,6 +147,7 @@ class TrafficPipeline:
         for t in (self._capture_thread, self._detection_thread, self._ocr_thread):
             if t is not None and t.is_alive():
                 t.join(timeout=3.0)
+        self.sheet_sync.stop()
         self.video.stop()
 
     def switch_source(self, raw_source: Union[int, str]) -> bool:
@@ -258,6 +270,7 @@ class TrafficPipeline:
                             target.plate_confidence = round(plate_conf, 2)
                             target.plate_image = filename
                             target.log_plate_path = str(log_dest)
+                    self.sheet_sync.mark_dirty()
             except Exception as exc:
                 logger.warning("OCR worker error for track %d: %s", task.track_id, exc)
             finally:
@@ -336,6 +349,8 @@ class TrafficPipeline:
                             existing.plate_height = ph
                         existing.confidence = round(det.confidence, 2)
                         existing.last_seen = wall_now
+            if detections:
+                self.sheet_sync.mark_dirty()
 
     def _annotate_frame(
         self, frame: np.ndarray, detections: List[VehicleDetection]
@@ -473,17 +488,21 @@ class TrafficPipeline:
                 "video_fps": round(self.video.video_fps, 2),
                 "gpu": self.use_gpu,
                 "timezone": self.tz_label,
+                "sheet_sync": self.sheet_sync.get_status(),
                 "counters": counters,
                 "frame_width": self._frame_size[0],
                 "frame_height": self._frame_size[1],
             }
 
-    def export_excel_bytes(self) -> bytes:
+    def _get_log_records_snapshot(self) -> List[Dict[str, Any]]:
         with self._lock:
-            records = sorted(
+            return sorted(
                 (asdict(r) for r in self._vehicle_log.values()),
                 key=lambda d: d["first_seen"],
             )
+
+    def export_excel_bytes(self) -> bytes:
+        records = self._get_log_records_snapshot()
         return build_excel_bytes(records, self.tz, self.tz_label)
 
     def reset_live(self) -> None:
@@ -497,6 +516,7 @@ class TrafficPipeline:
             except queue.Empty:
                 break
         self.ocr.reset()
+        self.detector.reset_types()
         for p in self.config.plates_dir.glob("plate_*.jpg"):
             p.unlink(missing_ok=True)
 
