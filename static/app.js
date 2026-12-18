@@ -1,24 +1,16 @@
 const statusDot = document.getElementById("status-dot");
 const sourceBadge = document.getElementById("source-badge");
 const fpsVal = document.getElementById("fps-val");
-const infFpsVal = document.getElementById("inf-fps-val");
+const detFpsVal = document.getElementById("det-fps-val");
 const cntTracked = document.getElementById("cnt-tracked");
 const cntFound = document.getElementById("cnt-found");
 const cntRead = document.getElementById("cnt-read");
-const cntSpeeds = document.getElementById("cnt-speeds");
 const vehicleList = document.getElementById("vehicle-list");
 const debugList = document.getElementById("debug-list");
 
 const btnDemo = document.getElementById("btn-demo");
 const btnCamera = document.getElementById("btn-camera");
-const calibrateBtn = document.getElementById("calibrate-btn");
-const resetBtn = document.getElementById("reset-btn");
-const calPanel = document.getElementById("cal-panel");
-const calLineA = document.getElementById("cal-line-a");
-const calLineB = document.getElementById("cal-line-b");
-const calDist = document.getElementById("cal-dist");
-const calSaveBtn = document.getElementById("cal-save");
-const calCancelBtn = document.getElementById("cal-cancel");
+const clearLogBtn = document.getElementById("clear-log-btn");
 
 function escapeHtml(text) {
   const div = document.createElement("div");
@@ -35,9 +27,8 @@ async function refreshStatus() {
     cntTracked.textContent = counters.tracked ?? 0;
     cntFound.textContent = counters.plates_found ?? 0;
     cntRead.textContent = counters.plates_read ?? 0;
-    cntSpeeds.textContent = counters.speeds ?? 0;
     fpsVal.textContent = Number(data.display_fps ?? data.fps ?? 0).toFixed(1);
-    infFpsVal.textContent = Number(data.inference_fps ?? 0).toFixed(1);
+    detFpsVal.textContent = Number(data.detection_fps ?? 0).toFixed(1);
     sourceBadge.textContent = `${data.mode || "demo"} (${data.source_status})`;
 
     btnDemo.classList.toggle("active", data.mode === "demo");
@@ -84,15 +75,12 @@ async function refreshVehicles() {
           displayText = "";
         }
 
-        const speedCls = v.speed_exact ? "v-speed" : "v-speed est";
-
         return `
           <div class="vehicle-card">
             <div class="v-meta">
               <div class="v-top">
                 <span class="v-id">#${v.track_id}</span>
                 <span class="v-type">${escapeHtml(v.type)}</span>
-                <span class="${speedCls}">${escapeHtml(v.speed_display || "measuring")}</span>
               </div>
               <div class="v-plate-row">
                 ${displayText ? `<span class="v-plate-text">${escapeHtml(displayText)}</span>` : ""}
@@ -153,41 +141,11 @@ btnCamera.addEventListener("click", async () => {
   refreshVehicles();
 });
 
-calibrateBtn.addEventListener("click", async () => {
-  const res = await fetch("/api/calibration");
-  if (res.ok) {
-    const cal = await res.json();
-    calLineA.value = cal.line_a ?? 0.45;
-    calLineB.value = cal.line_b ?? 0.75;
-    calDist.value = cal.line_distance_m ?? 10.0;
-  }
-  calPanel.classList.remove("hidden");
-});
-
-calCancelBtn.addEventListener("click", () => {
-  calPanel.classList.add("hidden");
-});
-
-calSaveBtn.addEventListener("click", async () => {
-  const res = await fetch("/api/calibration", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      line_a: parseFloat(calLineA.value),
-      line_b: parseFloat(calLineB.value),
-      line_distance_m: parseFloat(calDist.value),
-    }),
-  });
-  if (res.ok) {
-    calPanel.classList.add("hidden");
-    refreshStatus();
-  }
-});
-
-resetBtn.addEventListener("click", async () => {
-  await fetch("/api/reset", { method: "POST" });
+clearLogBtn.addEventListener("click", async () => {
+  await fetch("/api/clear_log", { method: "POST" });
   refreshVehicles();
   refreshStatus();
+  refreshDebug();
 });
 
 setInterval(refreshStatus, 1000);

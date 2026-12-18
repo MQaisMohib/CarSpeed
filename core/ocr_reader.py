@@ -200,7 +200,9 @@ class PlateOCRReader:
             voted_text, voted_conf = vote_plate_reads(list(state.reads))
             state.best_conf = voted_conf
 
-            if len(voted_text) >= 4 and voted_conf >= 0.40:
+            if (len(voted_text) >= 4 and voted_conf >= 0.40) or (
+                len(voted_text) >= 5 and voted_conf >= 0.30
+            ):
                 state.best_text = voted_text
                 state.plate_state = STATE_READ
             else:

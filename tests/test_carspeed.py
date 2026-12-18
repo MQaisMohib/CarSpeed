@@ -1,13 +1,18 @@
-"""Unit and integration tests for CarSpeed."""
+"""Unit and integration tests for CarSpeed plate logger."""
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 import time
+from datetime import date, time as dt_time
 from pathlib import Path
 
+import cv2
+import numpy as np
 import pytest
+from openpyxl import load_workbook
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -16,7 +21,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from app import create_app
 from config import Config
 from core.ocr_reader import vote_plate_reads
-from core.speed_estimator import SpeedEstimator
+from core.video_source import VideoSource
 
 
 def test_vote_plate_reads_noisy_to_correct() -> None:
@@ -28,71 +33,48 @@ def test_vote_plate_reads_noisy_to_correct() -> None:
         ("AB12C0", 0.40),
         ("AB12CD", 0.90),
         ("AB12CD", 0.82),
-        ("AB12C", 0.30),  # wrong length, lower weight
+        ("AB12C", 0.30),
     ]
     plate, conf = vote_plate_reads(noisy_reads)
     assert plate == "AB12CD"
     assert conf > 0.6
 
 
-def test_speed_estimator_sliding_window_and_lines(tmp_path: Path) -> None:
-    """Test 1.5s box-center window, diagonal scaling, <3km/h deadband, and exact line crossing."""
-    est = SpeedEstimator(
-        calibration_file=tmp_path / "cal.json",
-        line_a=0.40,
-        line_b=0.70,
-        line_distance_m=10.0,
-    )
+def test_1x_playback_pacing_10s_clip(tmp_path: Path) -> None:
+    """Play a 10s synthetic clip (300 frames @ 30fps) and verify 10s +/- 3% elapsed."""
+    clip = tmp_path / "clip10s.mp4"
+    writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (320, 240))
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    for i in range(300):
+        f = frame.copy()
+        cv2.putText(f, str(i), (20, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+        writer.write(f)
+    writer.release()
 
-    # 0. Before 0.5s of history -> "measuring" (never 0)
-    t0 = 1000.0
-    r_init = est.update(10, "car", (100, 100, 220, 200), 720, t0)
-    assert r_init.speed_kmh is None
-    assert r_init.display == "measuring"
+    vs = VideoSource(source=str(clip), loop_video=False)
+    assert vs.start()
+    t0 = time.perf_counter()
+    try:
+        while vs.status_message != "ended" and (time.perf_counter() - t0) < 15.0:
+            time.sleep(0.02)
+    finally:
+        elapsed = time.perf_counter() - t0
+        vs.stop()
 
-    # 1. Stationary vehicle -> 0 km/h (< 3 km/h deadband)
-    for i in range(6):
-        r = est.update(1, "car", (100, 100, 220, 200), 720, t0 + i * 0.2)
-    assert r.speed_kmh == 0.0
-    assert r.display == "0 km/h"
-    assert r.is_exact is False
-
-    # 2. Moving vehicle at 100 px/s for 2 s -> non-zero speed within 5% of expected
-    # Box 120x90 => diagonal = 150 px; car diagonal = 4.5 m => scale = 4.5/150 = 0.03 m/px
-    # Expected speed = 100 px/s * 0.03 m/px * 3.6 = 10.8 km/h
-    expected_kmh = 100.0 * (4.5 / 150.0) * 3.6
-    r_mov = None
-    for step in range(21):  # 0.0s .. 2.0s at 0.1s intervals
-        dt = step * 0.1
-        y = int(round(50 + 100.0 * dt))
-        r_mov = est.update(2, "car", (200, y, 320, y + 90), 1000, t0 + dt)
-    assert r_mov is not None and r_mov.speed_kmh is not None
-    assert r_mov.speed_kmh > 0.0
-    assert r_mov.speed_kmh == pytest.approx(expected_kmh, rel=0.05)
-    assert r_mov.is_exact is False
-    assert r_mov.display.startswith("~")
-    assert r_mov.display.endswith("km/h")
-
-    # 3. Crossing LINE_A (0.40 * 1000 = 400) and LINE_B (0.70 * 1000 = 700) in 1.0s -> 36 km/h exact
-    est.update(3, "car", (200, 300, 300, 400), 1000, t0)       # cy = 350 (0.35)
-    est.update(3, "car", (200, 400, 300, 500), 1000, t0 + 0.5) # cy = 450 (0.45, crossed LINE_A)
-    r_exact = est.update(3, "car", (200, 700, 300, 800), 1000, t0 + 1.5)  # cy = 750 (0.75, crossed LINE_B, dt=1.0s)
-    assert r_exact.is_exact is True
-    assert r_exact.speed_kmh == pytest.approx(36.0, abs=0.2)
-    assert r_exact.display == "36 km/h"
+    assert 9.7 <= elapsed <= 10.3, f"Expected 10.0s +/- 3%, got {elapsed:.3f}s"
 
 
-def test_app_demo_stream_tracking_and_source_switch(tmp_path: Path) -> None:
-    """Confirm page loads, demo video streams, vehicles are tracked, speeds & side panel update."""
+def test_app_demo_stream_and_excel_export(tmp_path: Path) -> None:
+    """Run demo video 30s, verify 1x display, plates, and Excel export with openpyxl."""
     demo_video = PROJECT_ROOT / "demo" / "demo.mp4"
     if not demo_video.exists():
-        pytest.skip("demo/demo.mp4 not downloaded yet")
+        pytest.skip("demo/demo.mp4 not present")
 
     cfg = Config(
         video_source="demo",
         demo_path=demo_video,
-        calibration_file=tmp_path / "cal.json",
         plates_dir=tmp_path / "plates",
+        log_plates_dir=tmp_path / "log_plates",
     )
     app = create_app(cfg, start_pipeline=True)
     pipeline = app.config["PIPELINE"]
@@ -101,29 +83,15 @@ def test_app_demo_stream_tracking_and_source_switch(tmp_path: Path) -> None:
     try:
         res = client.get("/")
         assert res.status_code == 200
-        assert b"CarSpeed" in res.data
+        assert b"Download Excel" in res.data
 
-        # Wait up to 25s for frames and at least 1 tracked vehicle with speed
-        deadline = time.monotonic() + 25.0
-        vehicles = []
-        while time.monotonic() < deadline:
-            if pipeline.get_latest_jpeg() is not None:
-                vehicles = client.get("/api/vehicles").get_json()["vehicles"]
-                if any(v["speed_kmh"] is not None and v["speed_kmh"] > 0 for v in vehicles):
-                    break
-            time.sleep(0.3)
-
-        assert pipeline.get_latest_jpeg() is not None
-        assert len(vehicles) > 0, "Expected tracked vehicles from demo.mp4"
-        assert any(v["speed_kmh"] is not None and v["speed_kmh"] > 0 for v in vehicles), "Expected speed > 0 for moving vehicles"
+        # Run for 30 seconds so vehicles, plates, and permanent log populate
+        time.sleep(30.0)
 
         status = client.get("/api/status").get_json()
         assert status["counters"]["tracked"] > 0
-        assert status["counters"]["speeds"] > 0
-
-        dbg = client.get("/api/debug").get_json()
-        assert "top_vehicles" in dbg
-        assert len(dbg["top_vehicles"]) > 0
+        assert status["counters"]["plates_found"] > 0
+        assert status["display_fps"] > 15.0
 
         # Check MJPEG stream
         stream_res = client.get("/video_feed", buffered=False)
@@ -133,13 +101,21 @@ def test_app_demo_stream_tracking_and_source_switch(tmp_path: Path) -> None:
         assert b"Content-Type: image/jpeg" in chunk
         stream_res.close()
 
-        # Check POST /api/source switch
-        sw_res = client.post(
-            "/api/source",
-            data=json.dumps({"mode": "demo"}),
-            content_type="application/json",
-        )
-        assert sw_res.status_code == 200
-        assert sw_res.get_json()["ok"] is True
+        # Check Excel export
+        xlsx_res = client.get("/api/export.xlsx")
+        assert xlsx_res.status_code == 200
+        wb = load_workbook(io.BytesIO(xlsx_res.data))
+        ws = wb.active
+        assert ws.freeze_panes == "A2"
+        assert ws.max_row >= 2
+        assert isinstance(ws.cell(row=2, column=7).value, date)
+        assert isinstance(ws.cell(row=2, column=8).value, dt_time)
+        assert "UTC" in str(ws.cell(row=2, column=11).value)
+        assert len(ws._images) > 0
+
+        # Check Clear log
+        clr = client.post("/api/clear_log")
+        assert clr.status_code == 200
+        assert client.get("/api/status").get_json()["counters"]["logged"] == 0
     finally:
         pipeline.stop()

@@ -1,4 +1,4 @@
-"""Flask entry point for CarSpeed."""
+"""Flask entry point for CarSpeed plate logger."""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def create_app(config: Optional[Config] = None, start_pipeline: bool = True) -> 
                     b"--frame\r\n"
                     b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
                 )
-                time.sleep(0.03)
+                time.sleep(0.025)
 
         return Response(
             generate(), mimetype="multipart/x-mixed-replace; boundary=frame"
@@ -100,24 +100,25 @@ def create_app(config: Optional[Config] = None, start_pipeline: bool = True) -> 
         ok = pipeline.switch_source(target)
         return jsonify({"ok": ok, "status": pipeline.get_status()})
 
-    @app.route("/api/calibration", methods=["GET", "POST"])
-    def api_calibration() -> Response:
-        if request.method == "GET":
-            return jsonify(pipeline.get_status()["calibration"])
+    @app.route("/api/export.xlsx")
+    def api_export_excel() -> Response:
+        xlsx_bytes = pipeline.export_excel_bytes()
+        return Response(
+            xlsx_bytes,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": 'attachment; filename="vehicle_plate_log.xlsx"'
+            },
+        )
 
-        data = request.get_json(silent=True) or {}
-        try:
-            line_a = float(data.get("line_a", cfg.line_a))
-            line_b = float(data.get("line_b", cfg.line_b))
-            line_distance_m = float(data.get("line_distance_m", cfg.line_distance_m))
-            pipeline.set_line_calibration(line_a, line_b, line_distance_m)
-        except (TypeError, ValueError) as exc:
-            return jsonify({"error": str(exc)}), 400
-        return jsonify({"ok": True, "calibration": pipeline.get_status()["calibration"]})
+    @app.route("/api/clear_log", methods=["POST"])
+    def api_clear_log() -> Response:
+        pipeline.clear_log()
+        return jsonify({"ok": True})
 
     @app.route("/api/reset", methods=["POST"])
     def api_reset() -> Response:
-        pipeline.reset()
+        pipeline.reset_live()
         return jsonify({"ok": True})
 
     @app.route("/plates/<path:filename>")
@@ -130,7 +131,7 @@ def create_app(config: Optional[Config] = None, start_pipeline: bool = True) -> 
 if __name__ == "__main__":
     cfg = Config()
     application = create_app(cfg, start_pipeline=True)
-    logger.info("Starting CarSpeed on http://%s:%s", cfg.host, cfg.port)
+    logger.info("Starting CarSpeed Plate Logger on http://%s:%s", cfg.host, cfg.port)
     try:
         application.run(host=cfg.host, port=cfg.port, threaded=True, use_reloader=False)
     finally:

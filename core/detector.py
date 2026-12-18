@@ -183,7 +183,8 @@ class VehicleAndPlateDetector:
                 py1 = max(0, y1 + int(round(ey1 / enlarge)))
                 px2 = min(full_frame.shape[1], x1 + int(round(ex2 / enlarge)))
                 py2 = min(full_frame.shape[0], y1 + int(round(ey2 / enlarge)))
-                if px2 > px1 and py2 > py1:
+                pw, ph = px2 - px1, py2 - py1
+                if pw >= 24 and ph >= 8 and (pw / float(ph)) >= 1.3:
                     return (px1, py1, px2, py2), p_conf
             return None, 0.0
 

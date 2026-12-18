@@ -70,6 +70,9 @@ body {
   font-size: 0.8rem;
   font-weight: 600;
   cursor: pointer;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
 }
 .btn:hover:not(:disabled) { opacity: 0.88; }
 .btn-switch { border-radius: 0; background: var(--surface-2); color: var(--muted); }
@@ -173,8 +176,7 @@ body {
   background: rgba(56, 189, 248, 0.16);
   color: var(--accent);
 }
-.v-speed { font-size: 0.95rem; font-weight: 700; color: var(--green); }
-.v-speed.est { color: var(--amber); }
+
 
 .v-plate-row { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
 .v-plate-text {
