@@ -29,7 +29,11 @@ def ensure_demo_video(demo_path: Path, demo_url: str) -> Path:
 
 
 class VideoSource:
-    """Reads frames in a background thread from demo video, webcam, RTSP, or file."""
+    """Reads frames in a background thread from demo video, webcam, RTSP, or file.
+
+    Keeps the original full-resolution frame and provides video-time timestamps
+    (frame_index / video_fps for files, time.time() for live cameras).
+    """
 
     def __init__(
         self,
@@ -50,13 +54,23 @@ class VideoSource:
         self._lock = threading.Lock()
         self._cap_lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
+        self._latest_timestamp: float = 0.0
         self._frame_id: int = 0
+        self._file_frame_counter: int = 0
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._is_file = False
         self._source_fps: float = 25.0
         self.status_message: str = "initializing"
         self.mode: str = "demo" if str(source).lower() == "demo" else "camera"
+
+    @property
+    def is_file(self) -> bool:
+        return self._is_file
+
+    @property
+    def video_fps(self) -> float:
+        return self._source_fps
 
     def _resolve_source(self, raw: Union[int, str]) -> Union[int, str]:
         if isinstance(raw, str) and raw.strip().lower() == "demo":
@@ -87,6 +101,7 @@ class VideoSource:
         self.raw_source = new_source
         with self._lock:
             self._latest_frame = None
+            self._file_frame_counter = 0
         return self._open_resolved(new_source)
 
     def _open_resolved(self, raw: Union[int, str]) -> bool:
@@ -117,17 +132,10 @@ class VideoSource:
             else:
                 self._source_fps = 25.0
 
+            self._file_frame_counter = 0
             self.status_message = "streaming"
             logger.info("Opened video source %s (%.1f FPS)", self.source, self._source_fps)
             return True
-
-    def _resize(self, frame: np.ndarray) -> np.ndarray:
-        h, w = frame.shape[:2]
-        if w <= self.target_width:
-            return frame
-        scale = self.target_width / float(w)
-        new_h = int(round(h * scale))
-        return cv2.resize(frame, (self.target_width, new_h), interpolation=cv2.INTER_AREA)
 
     def _reader_loop(self) -> None:
         while self._running:
@@ -155,10 +163,14 @@ class VideoSource:
                     time.sleep(0.1)
                 continue
 
-            frame = self._resize(frame)
             with self._lock:
-                self._latest_frame = frame
+                self._file_frame_counter += 1
                 self._frame_id += 1
+                if self._is_file:
+                    self._latest_timestamp = self._file_frame_counter / self._source_fps
+                else:
+                    self._latest_timestamp = time.time()
+                self._latest_frame = frame
                 self.status_message = "streaming"
 
             if frame_interval > 0:
@@ -167,11 +179,12 @@ class VideoSource:
                 if sleep_for > 0:
                     time.sleep(sleep_for)
 
-    def read(self) -> Tuple[int, Optional[np.ndarray]]:
+    def read(self) -> Tuple[int, Optional[np.ndarray], float]:
+        """Return (frame_id, full_res_frame_copy, video_timestamp)."""
         with self._lock:
             if self._latest_frame is None:
-                return 0, None
-            return self._frame_id, self._latest_frame.copy()
+                return 0, None, 0.0
+            return self._frame_id, self._latest_frame.copy(), self._latest_timestamp
 
     def stop(self) -> None:
         self._running = False

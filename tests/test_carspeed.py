@@ -44,19 +44,31 @@ def test_speed_estimator_sliding_window_and_lines(tmp_path: Path) -> None:
         line_distance_m=10.0,
     )
 
-    # 1. Stationary vehicle -> 0 km/h (< 3 km/h deadband)
+    # 0. Before 0.5s of history -> "measuring" (never 0)
     t0 = 1000.0
+    r_init = est.update(10, "car", (100, 100, 220, 200), 720, t0)
+    assert r_init.speed_kmh is None
+    assert r_init.display == "measuring"
+
+    # 1. Stationary vehicle -> 0 km/h (< 3 km/h deadband)
     for i in range(6):
         r = est.update(1, "car", (100, 100, 220, 200), 720, t0 + i * 0.2)
     assert r.speed_kmh == 0.0
     assert r.display == "0 km/h"
     assert r.is_exact is False
 
-    # 2. Moving vehicle -> "~N km/h" estimate
-    for i in range(8):
-        y = 100 + i * 25
-        r_mov = est.update(2, "car", (200, y, 360, y + 120), 720, t0 + i * 0.2)
-    assert r_mov.speed_kmh > 3.0
+    # 2. Moving vehicle at 100 px/s for 2 s -> non-zero speed within 5% of expected
+    # Box 120x90 => diagonal = 150 px; car diagonal = 4.5 m => scale = 4.5/150 = 0.03 m/px
+    # Expected speed = 100 px/s * 0.03 m/px * 3.6 = 10.8 km/h
+    expected_kmh = 100.0 * (4.5 / 150.0) * 3.6
+    r_mov = None
+    for step in range(21):  # 0.0s .. 2.0s at 0.1s intervals
+        dt = step * 0.1
+        y = int(round(50 + 100.0 * dt))
+        r_mov = est.update(2, "car", (200, y, 320, y + 90), 1000, t0 + dt)
+    assert r_mov is not None and r_mov.speed_kmh is not None
+    assert r_mov.speed_kmh > 0.0
+    assert r_mov.speed_kmh == pytest.approx(expected_kmh, rel=0.05)
     assert r_mov.is_exact is False
     assert r_mov.display.startswith("~")
     assert r_mov.display.endswith("km/h")
@@ -97,17 +109,21 @@ def test_app_demo_stream_tracking_and_source_switch(tmp_path: Path) -> None:
         while time.monotonic() < deadline:
             if pipeline.get_latest_jpeg() is not None:
                 vehicles = client.get("/api/vehicles").get_json()["vehicles"]
-                if any(v["speed_kmh"] > 0 for v in vehicles):
+                if any(v["speed_kmh"] is not None and v["speed_kmh"] > 0 for v in vehicles):
                     break
             time.sleep(0.3)
 
         assert pipeline.get_latest_jpeg() is not None
         assert len(vehicles) > 0, "Expected tracked vehicles from demo.mp4"
-        assert any(v["speed_kmh"] > 0 for v in vehicles), "Expected speed > 0 for moving vehicles"
+        assert any(v["speed_kmh"] is not None and v["speed_kmh"] > 0 for v in vehicles), "Expected speed > 0 for moving vehicles"
 
         status = client.get("/api/status").get_json()
         assert status["counters"]["tracked"] > 0
         assert status["counters"]["speeds"] > 0
+
+        dbg = client.get("/api/debug").get_json()
+        assert "top_vehicles" in dbg
+        assert len(dbg["top_vehicles"]) > 0
 
         # Check MJPEG stream
         stream_res = client.get("/video_feed", buffered=False)

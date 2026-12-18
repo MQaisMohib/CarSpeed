@@ -6,6 +6,7 @@ const cntFound = document.getElementById("cnt-found");
 const cntRead = document.getElementById("cnt-read");
 const cntSpeeds = document.getElementById("cnt-speeds");
 const vehicleList = document.getElementById("vehicle-list");
+const debugList = document.getElementById("debug-list");
 
 const btnDemo = document.getElementById("btn-demo");
 const btnCamera = document.getElementById("btn-camera");
@@ -89,7 +90,7 @@ async function refreshVehicles() {
               <div class="v-top">
                 <span class="v-id">#${v.track_id}</span>
                 <span class="v-type">${escapeHtml(v.type)}</span>
-                <span class="${speedCls}">${escapeHtml(v.speed_display || "0 km/h")}</span>
+                <span class="${speedCls}">${escapeHtml(v.speed_display || "measuring")}</span>
               </div>
               <div class="v-plate-row">
                 ${displayText ? `<span class="v-plate-text">${escapeHtml(displayText)}</span>` : ""}
@@ -103,6 +104,30 @@ async function refreshVehicles() {
       .join("");
   } catch {
     // ignore transient poll errors
+  }
+}
+
+async function refreshDebug() {
+  try {
+    const res = await fetch("/api/debug");
+    const data = await res.json();
+    const items = data.top_vehicles || [];
+    if (items.length === 0) {
+      debugList.innerHTML = '<div class="debug-row">No vehicles yet</div>';
+      return;
+    }
+    debugList.innerHTML = items
+      .map((d) => {
+        const box = `${d.box_size_px[0]}x${d.box_size_px[1]}px`;
+        const pbox = d.plate_box_size_px
+          ? `${d.plate_box_size_px[0]}x${d.plate_box_size_px[1]}px`
+          : "none";
+        const ocr = d.ocr_text ? `${d.ocr_text} (${d.ocr_confidence})` : d.plate_state;
+        return `<div class="debug-row"><strong>#${d.track_id} ${escapeHtml(d.type)}</strong> | box:${box} | plate:${pbox} | ocr:${escapeHtml(ocr)}</div>`;
+      })
+      .join("");
+  } catch {
+    // ignore transient errors
   }
 }
 
@@ -165,5 +190,7 @@ resetBtn.addEventListener("click", async () => {
 
 setInterval(refreshStatus, 1000);
 setInterval(refreshVehicles, 800);
+setInterval(refreshDebug, 1000);
 refreshStatus();
 refreshVehicles();
+refreshDebug();

@@ -31,7 +31,7 @@ TYPE_COLORS = {
 class TrackedVehicleRecord:
     track_id: int
     type: str
-    speed_kmh: float
+    speed_kmh: Optional[float]
     speed_exact: bool
     speed_display: str
     plate_text: str
@@ -40,6 +40,10 @@ class TrackedVehicleRecord:
     plate_confidence: float
     plate_image: Optional[str]
     confidence: float
+    box_width: int
+    box_height: int
+    plate_width: Optional[int]
+    plate_height: Optional[int]
     first_seen: float
     last_seen: float
 
@@ -67,6 +71,7 @@ class TrafficPipeline:
             conf_threshold=config.conf_threshold,
             plate_conf_threshold=config.plate_conf_threshold,
             imgsz=config.imgsz,
+            process_width=config.process_width,
             use_gpu=self.use_gpu,
         )
         self.ocr = PlateOCRReader(
@@ -117,19 +122,19 @@ class TrafficPipeline:
         fps_t0 = time.monotonic()
 
         while self._running:
-            frame_id, frame = self.video.read()
+            frame_id, frame, video_ts = self.video.read()
             if frame is None or frame_id == last_processed_id:
                 time.sleep(0.01)
                 continue
 
             last_processed_id = frame_id
-            now = time.time()
+            wall_now = time.time()
             h, w = frame.shape[:2]
 
             run_inference = (frame_id % self.config.frame_skip) == 0
             if run_inference:
                 detections = self.detector.detect_and_track(frame)
-                self._process_detections(frame, detections, h, now)
+                self._process_detections(frame, detections, h, video_ts, wall_now)
                 self._last_detections = detections
             else:
                 detections = self._last_detections
@@ -148,29 +153,37 @@ class TrafficPipeline:
                     self._fps = round(fps_counter / elapsed, 1)
                 fps_counter = 0
                 fps_t0 = time.monotonic()
-                self._cleanup_old_records(now)
+                self._cleanup_old_records(wall_now)
 
     def _process_detections(
         self,
-        frame: np.ndarray,
+        full_frame: np.ndarray,
         detections: List[VehicleDetection],
         frame_height: int,
-        now: float,
+        video_ts: float,
+        wall_now: float,
     ) -> None:
         for det in detections:
             spd = self.speed.update(
-                det.track_id, det.vehicle_type, det.bbox, frame_height, now
+                det.track_id, det.vehicle_type, det.bbox, frame_height, video_ts
             )
+
+            bw = max(0, det.bbox[2] - det.bbox[0])
+            bh = max(0, det.bbox[3] - det.bbox[1])
 
             plate_text = ""
             plate_conf = 0.0
             plate_state = STATE_LOOKING
             plate_found = False
             plate_img_name: Optional[str] = None
+            pw: Optional[int] = None
+            ph: Optional[int] = None
 
             if det.plate_bbox is not None:
                 px1, py1, px2, py2 = det.plate_bbox
-                plate_crop = frame[py1:py2, px1:px2]
+                pw = max(0, px2 - px1)
+                ph = max(0, py2 - py1)
+                plate_crop = full_frame[py1:py2, px1:px2]
                 if plate_crop.size > 0:
                     plate_found = True
                     plate_text, plate_conf, plate_state, is_sharper = self.ocr.read_plate(
@@ -197,23 +210,31 @@ class TrafficPipeline:
                         plate_confidence=round(plate_conf, 2),
                         plate_image=plate_img_name,
                         confidence=round(det.confidence, 2),
-                        first_seen=now,
-                        last_seen=now,
+                        box_width=bw,
+                        box_height=bh,
+                        plate_width=pw,
+                        plate_height=ph,
+                        first_seen=wall_now,
+                        last_seen=wall_now,
                     )
                 else:
                     existing.type = det.vehicle_type
                     existing.speed_kmh = spd.speed_kmh
                     existing.speed_exact = spd.is_exact
                     existing.speed_display = spd.display
+                    existing.box_width = bw
+                    existing.box_height = bh
                     if plate_found:
                         existing.plate_found = True
                         existing.plate_state = plate_state
                         existing.plate_text = plate_text
                         existing.plate_confidence = round(plate_conf, 2)
+                        existing.plate_width = pw
+                        existing.plate_height = ph
                         if plate_img_name:
                             existing.plate_image = plate_img_name
                     existing.confidence = round(det.confidence, 2)
-                    existing.last_seen = now
+                    existing.last_seen = wall_now
 
     def _annotate_frame(
         self, frame: np.ndarray, detections: List[VehicleDetection]
@@ -236,7 +257,7 @@ class TrafficPipeline:
             cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
 
             rec = records_snapshot.get(det.track_id)
-            spd_label = rec.speed_display if rec else "0 km/h"
+            spd_label = rec.speed_display if rec else "measuring"
             plate = rec.plate_text if (rec and rec.plate_state == "read") else ""
 
             label_parts = [f"#{det.track_id} {det.vehicle_type}", spd_label]
@@ -315,6 +336,32 @@ class TrafficPipeline:
                 result.append(d)
             return result
 
+    def get_debug_info(self) -> List[Dict[str, Any]]:
+        """Return debug metrics for the 5 largest vehicles."""
+        with self._lock:
+            largest = sorted(
+                self._vehicles.values(),
+                key=lambda r: r.box_width * r.box_height,
+                reverse=True,
+            )[:5]
+            return [
+                {
+                    "track_id": r.track_id,
+                    "type": r.type,
+                    "box_size_px": [r.box_width, r.box_height],
+                    "plate_box_size_px": (
+                        [r.plate_width, r.plate_height]
+                        if r.plate_width is not None and r.plate_height is not None
+                        else None
+                    ),
+                    "ocr_text": r.plate_text,
+                    "ocr_confidence": r.plate_confidence,
+                    "plate_state": r.plate_state,
+                    "speed_display": r.speed_display,
+                }
+                for r in largest
+            ]
+
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
             cal = self.speed.calibration
@@ -323,7 +370,9 @@ class TrafficPipeline:
                 "tracked": len(records),
                 "plates_found": sum(1 for r in records if r.plate_found),
                 "plates_read": sum(1 for r in records if r.plate_state == "read"),
-                "speeds": sum(1 for r in records if r.speed_kmh > 0),
+                "speeds": sum(
+                    1 for r in records if r.speed_kmh is not None and r.speed_kmh > 0
+                ),
             }
             return {
                 "mode": self.video.mode,

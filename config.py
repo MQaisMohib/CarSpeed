@@ -59,7 +59,7 @@ class Config:
         default_factory=lambda: float(os.getenv("CONF_THRESHOLD", "0.35"))
     )
     plate_conf_threshold: float = field(
-        default_factory=lambda: float(os.getenv("PLATE_CONF_THRESHOLD", "0.3"))
+        default_factory=lambda: float(os.getenv("PLATE_CONF_THRESHOLD", "0.15"))
     )
 
     ocr_languages: List[str] = field(

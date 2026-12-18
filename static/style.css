@@ -219,6 +219,29 @@ body {
 
 .hidden { display: none !important; }
 
+.debug-section {
+  border-top: 1px solid var(--border);
+  padding: 0.65rem 0.85rem;
+  background: #0f172a;
+  font-size: 0.74rem;
+}
+.debug-header {
+  font-weight: 700;
+  color: var(--muted);
+  margin-bottom: 0.4rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.debug-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text);
+}
+.debug-row { color: var(--muted); }
+.debug-row strong { color: var(--accent); }
+
 @media (max-width: 960px) {
   body { height: auto; overflow: auto; }
   .layout { grid-template-columns: 1fr; }

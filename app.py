@@ -78,6 +78,10 @@ def create_app(config: Optional[Config] = None, start_pipeline: bool = True) -> 
     def api_status() -> Response:
         return jsonify(pipeline.get_status())
 
+    @app.route("/api/debug")
+    def api_debug() -> Response:
+        return jsonify({"top_vehicles": pipeline.get_debug_info()})
+
     @app.route("/api/source", methods=["POST"])
     def api_source() -> Response:
         data = request.get_json(silent=True) or {}

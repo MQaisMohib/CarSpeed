@@ -9,7 +9,7 @@ import statistics
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,7 @@ VEHICLE_DIAGONAL_M = {
 
 @dataclass
 class SpeedReading:
-    speed_kmh: float
+    speed_kmh: Optional[float]  # None while "measuring"
     is_exact: bool  # True when calibrated two-line crossing was measured
     display: str
 
@@ -49,11 +49,13 @@ class SpeedEstimator:
         line_distance_m: float = 10.0,
         meters_per_pixel: Optional[float] = None,
         window_seconds: float = 1.5,
+        min_history_seconds: float = 0.5,
         median_window: int = 7,
         deadband_kmh: float = 3.0,
     ) -> None:
         self.calibration_file = calibration_file
         self.window_seconds = window_seconds
+        self.min_history_seconds = min_history_seconds
         self.median_window = median_window
         self.deadband_kmh = deadband_kmh
 
@@ -64,7 +66,7 @@ class SpeedEstimator:
             meters_per_pixel=meters_per_pixel,
         )
 
-        # Per-track center history: deque of (cx, cy, diag_px, timestamp)
+        # Deque of (time, box_center_x, box_center_y, box_diagonal_px) per track
         self._centers: Dict[int, Deque[Tuple[float, float, float, float]]] = {}
         # Last 7 raw speed estimates per track for median smoothing
         self._speed_samples: Dict[int, Deque[float]] = {}
@@ -120,7 +122,9 @@ class SpeedEstimator:
         self.reset_tracks()
 
     @staticmethod
-    def format_speed(speed_kmh: float, is_exact: bool) -> str:
+    def format_speed(speed_kmh: Optional[float], is_exact: bool) -> str:
+        if speed_kmh is None:
+            return "measuring"
         if speed_kmh <= 0.0:
             return "0 km/h"
         rounded = int(round(speed_kmh))
@@ -140,20 +144,20 @@ class SpeedEstimator:
         cy = (y1 + y2) / 2.0
         diag_px = max(1.0, math.hypot(x2 - x1, y2 - y1))
 
-        # 1. Check exact two-line crossing (using bottom-center or center y)
+        # 1. Check exact two-line crossing
         y_norm = cy / max(1, frame_height)
         self._check_line_crossing(track_id, y_norm, timestamp)
 
-        # 2. Compute 1.5s sliding window box-center movement speed estimate
+        # 2. Deque of (time, cx, cy, diag_px) over the last 1.5s
         buf = self._centers.setdefault(track_id, deque())
-        buf.append((cx, cy, diag_px, timestamp))
-        while len(buf) > 2 and (timestamp - buf[0][3]) > self.window_seconds:
+        buf.append((timestamp, cx, cy, diag_px))
+        while len(buf) > 2 and (timestamp - buf[0][0]) > self.window_seconds:
             buf.popleft()
 
         if len(buf) >= 2:
-            x0, y0, d0, t0 = buf[0]
+            t0, x0, y0, d0 = buf[0]
             dt = timestamp - t0
-            if dt >= 0.2:
+            if dt >= self.min_history_seconds:
                 dist_px = math.hypot(cx - x0, cy - y0)
                 if self._calibration.meters_per_pixel is not None:
                     mpp = self._calibration.meters_per_pixel
@@ -180,12 +184,15 @@ class SpeedEstimator:
                 display=self.format_speed(spd, is_exact=True),
             )
 
-        est = self._estimated_speed.get(track_id, 0.0)
-        return SpeedReading(
-            speed_kmh=est,
-            is_exact=False,
-            display=self.format_speed(est, is_exact=False),
-        )
+        if track_id in self._estimated_speed:
+            est = self._estimated_speed[track_id]
+            return SpeedReading(
+                speed_kmh=est,
+                is_exact=False,
+                display=self.format_speed(est, is_exact=False),
+            )
+
+        return SpeedReading(speed_kmh=None, is_exact=False, display="measuring")
 
     def _check_line_crossing(
         self, track_id: int, y_norm: float, timestamp: float
