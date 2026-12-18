@@ -1,6 +1,7 @@
 const statusDot = document.getElementById("status-dot");
 const sourceBadge = document.getElementById("source-badge");
 const fpsVal = document.getElementById("fps-val");
+const infFpsVal = document.getElementById("inf-fps-val");
 const cntTracked = document.getElementById("cnt-tracked");
 const cntFound = document.getElementById("cnt-found");
 const cntRead = document.getElementById("cnt-read");
@@ -35,7 +36,8 @@ async function refreshStatus() {
     cntFound.textContent = counters.plates_found ?? 0;
     cntRead.textContent = counters.plates_read ?? 0;
     cntSpeeds.textContent = counters.speeds ?? 0;
-    fpsVal.textContent = Number(data.fps || 0).toFixed(1);
+    fpsVal.textContent = Number(data.display_fps ?? data.fps ?? 0).toFixed(1);
+    infFpsVal.textContent = Number(data.inference_fps ?? 0).toFixed(1);
     sourceBadge.textContent = `${data.mode || "demo"} (${data.source_status})`;
 
     btnDemo.classList.toggle("active", data.mode === "demo");

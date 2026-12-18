@@ -1,8 +1,9 @@
-"""Background processing pipeline coordinating video, detection, OCR, and speed."""
+"""3-thread pipeline: (1) capture/MJPEG display, (2) inference/tracking, (3) OCR worker."""
 
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -48,8 +49,14 @@ class TrackedVehicleRecord:
     last_seen: float
 
 
+@dataclass
+class OCRTask:
+    track_id: int
+    plate_crop: np.ndarray
+
+
 class TrafficPipeline:
-    """Runs CV inference in a background thread and serves thread-safe state."""
+    """Decoupled 3-thread CV pipeline for smooth MJPEG streaming."""
 
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -90,24 +97,50 @@ class TrafficPipeline:
         self._lock = threading.Lock()
         self._vehicles: Dict[int, TrackedVehicleRecord] = {}
         self._latest_jpeg: Optional[bytes] = None
-        self._last_detections: List[VehicleDetection] = []
+        self._latest_detections: List[VehicleDetection] = []
         self._frame_size: Tuple[int, int] = (1280, 720)
-        self._fps: float = 0.0
+        self._display_fps: float = 0.0
+        self._inference_fps: float = 0.0
+
+        # Latest raw frame handoff from Thread 1 (capture) -> Thread 2 (inference)
+        self._capture_cond = threading.Condition()
+        self._captured_frame_id: int = 0
+        self._captured_frame: Optional[np.ndarray] = None
+        self._captured_ts: float = 0.0
+
+        # Small bounded queue from Thread 2 (inference) -> Thread 3 (OCR worker)
+        self._ocr_queue: queue.Queue[OCRTask] = queue.Queue(maxsize=12)
+
         self._running = False
-        self._thread: Optional[threading.Thread] = None
+        self._capture_thread: Optional[threading.Thread] = None
+        self._inference_thread: Optional[threading.Thread] = None
+        self._ocr_thread: Optional[threading.Thread] = None
 
     def start(self) -> bool:
         if not self.video.start():
             logger.warning("Video source failed to open at startup: %s", self.config.video_source)
         self._running = True
-        self._thread = threading.Thread(target=self._run_loop, daemon=True)
-        self._thread.start()
+        self._capture_thread = threading.Thread(
+            target=self._capture_publish_loop, name="capture-display", daemon=True
+        )
+        self._inference_thread = threading.Thread(
+            target=self._inference_loop, name="inference-track", daemon=True
+        )
+        self._ocr_thread = threading.Thread(
+            target=self._ocr_loop, name="ocr-worker", daemon=True
+        )
+        self._capture_thread.start()
+        self._inference_thread.start()
+        self._ocr_thread.start()
         return True
 
     def stop(self) -> None:
         self._running = False
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=3.0)
+        with self._capture_cond:
+            self._capture_cond.notify_all()
+        for t in (self._capture_thread, self._inference_thread, self._ocr_thread):
+            if t is not None and t.is_alive():
+                t.join(timeout=3.0)
         self.video.stop()
 
     def switch_source(self, raw_source: Union[int, str]) -> bool:
@@ -116,31 +149,36 @@ class TrafficPipeline:
         self.reset()
         return self.video.switch_source(parsed)
 
-    def _run_loop(self) -> None:
-        last_processed_id = 0
+    # ------------------------------------------------------------------
+    # Thread 1: Capture & immediate MJPEG publishing at real video FPS
+    # ------------------------------------------------------------------
+    def _capture_publish_loop(self) -> None:
+        last_seen_id = 0
         fps_counter = 0
         fps_t0 = time.monotonic()
 
         while self._running:
             frame_id, frame, video_ts = self.video.read()
-            if frame is None or frame_id == last_processed_id:
-                time.sleep(0.01)
+            if frame is None or frame_id == last_seen_id:
+                time.sleep(0.005)
                 continue
 
-            last_processed_id = frame_id
-            wall_now = time.time()
+            last_seen_id = frame_id
             h, w = frame.shape[:2]
 
-            run_inference = (frame_id % self.config.frame_skip) == 0
-            if run_inference:
-                detections = self.detector.detect_and_track(frame)
-                self._process_detections(frame, detections, h, video_ts, wall_now)
-                self._last_detections = detections
-            else:
-                detections = self._last_detections
+            # Hand off newest frame to inference thread (overwrites older unconsumed frame)
+            with self._capture_cond:
+                self._captured_frame_id = frame_id
+                self._captured_frame = frame
+                self._captured_ts = video_ts
+                self._capture_cond.notify_all()
+
+            # Draw latest detection boxes on a copy and publish immediately
+            with self._lock:
+                detections = list(self._latest_detections)
 
             annotated = self._annotate_frame(frame, detections)
-            ok, buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 82])
+            ok, buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
             if ok:
                 with self._lock:
                     self._latest_jpeg = buf.tobytes()
@@ -150,12 +188,83 @@ class TrafficPipeline:
             elapsed = time.monotonic() - fps_t0
             if elapsed >= 1.0:
                 with self._lock:
-                    self._fps = round(fps_counter / elapsed, 1)
+                    self._display_fps = round(fps_counter / elapsed, 1)
+                fps_counter = 0
+                fps_t0 = time.monotonic()
+
+    # ------------------------------------------------------------------
+    # Thread 2: Inference & tracking on newest captured frame only
+    # ------------------------------------------------------------------
+    def _inference_loop(self) -> None:
+        last_processed_id = 0
+        fps_counter = 0
+        fps_t0 = time.monotonic()
+
+        while self._running:
+            with self._capture_cond:
+                while self._running and (
+                    self._captured_frame is None
+                    or self._captured_frame_id == last_processed_id
+                ):
+                    self._capture_cond.wait(timeout=0.1)
+                if not self._running:
+                    break
+                frame_id = self._captured_frame_id
+                frame = self._captured_frame.copy()
+                video_ts = self._captured_ts
+
+            last_processed_id = frame_id
+            wall_now = time.time()
+            h = frame.shape[0]
+
+            detections = self.detector.detect_and_track(frame)
+            self._update_tracks_and_enqueue_ocr(frame, detections, h, video_ts, wall_now)
+
+            with self._lock:
+                self._latest_detections = detections
+
+            fps_counter += 1
+            elapsed = time.monotonic() - fps_t0
+            if elapsed >= 1.0:
+                with self._lock:
+                    self._inference_fps = round(fps_counter / elapsed, 1)
                 fps_counter = 0
                 fps_t0 = time.monotonic()
                 self._cleanup_old_records(wall_now)
 
-    def _process_detections(
+    # ------------------------------------------------------------------
+    # Thread 3: OCR worker fed by small bounded queue
+    # ------------------------------------------------------------------
+    def _ocr_loop(self) -> None:
+        while self._running:
+            try:
+                task = self._ocr_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+
+            try:
+                plate_text, plate_conf, plate_state, is_sharper = self.ocr.read_plate(
+                    task.track_id, task.plate_crop
+                )
+                filename = f"plate_{task.track_id}.jpg"
+                dest = self.config.plates_dir / filename
+                if is_sharper or not dest.exists():
+                    cv2.imwrite(str(dest), task.plate_crop)
+
+                with self._lock:
+                    rec = self._vehicles.get(task.track_id)
+                    if rec is not None:
+                        rec.plate_found = True
+                        rec.plate_state = plate_state
+                        rec.plate_text = plate_text
+                        rec.plate_confidence = round(plate_conf, 2)
+                        rec.plate_image = filename
+            except Exception as exc:
+                logger.warning("OCR worker error for track %d: %s", task.track_id, exc)
+            finally:
+                self._ocr_queue.task_done()
+
+    def _update_tracks_and_enqueue_ocr(
         self,
         full_frame: np.ndarray,
         detections: List[VehicleDetection],
@@ -171,13 +280,9 @@ class TrafficPipeline:
             bw = max(0, det.bbox[2] - det.bbox[0])
             bh = max(0, det.bbox[3] - det.bbox[1])
 
-            plate_text = ""
-            plate_conf = 0.0
-            plate_state = STATE_LOOKING
-            plate_found = False
-            plate_img_name: Optional[str] = None
             pw: Optional[int] = None
             ph: Optional[int] = None
+            plate_found = False
 
             if det.plate_bbox is not None:
                 px1, py1, px2, py2 = det.plate_bbox
@@ -186,14 +291,19 @@ class TrafficPipeline:
                 plate_crop = full_frame[py1:py2, px1:px2]
                 if plate_crop.size > 0:
                     plate_found = True
-                    plate_text, plate_conf, plate_state, is_sharper = self.ocr.read_plate(
-                        det.track_id, plate_crop
-                    )
-                    filename = f"plate_{det.track_id}.jpg"
-                    dest = self.config.plates_dir / filename
-                    if is_sharper or not dest.exists():
-                        cv2.imwrite(str(dest), plate_crop)
-                    plate_img_name = filename
+                    # Non-blocking enqueue; drop oldest if full so inference never stalls
+                    if self._ocr_queue.full():
+                        try:
+                            self._ocr_queue.get_nowait()
+                            self._ocr_queue.task_done()
+                        except queue.Empty:
+                            pass
+                    try:
+                        self._ocr_queue.put_nowait(
+                            OCRTask(track_id=det.track_id, plate_crop=plate_crop.copy())
+                        )
+                    except queue.Full:
+                        pass
 
             with self._lock:
                 existing = self._vehicles.get(det.track_id)
@@ -204,11 +314,11 @@ class TrafficPipeline:
                         speed_kmh=spd.speed_kmh,
                         speed_exact=spd.is_exact,
                         speed_display=spd.display,
-                        plate_text=plate_text,
-                        plate_state=plate_state,
+                        plate_text="",
+                        plate_state=STATE_LOOKING,
                         plate_found=plate_found,
-                        plate_confidence=round(plate_conf, 2),
-                        plate_image=plate_img_name,
+                        plate_confidence=0.0,
+                        plate_image=None,
                         confidence=round(det.confidence, 2),
                         box_width=bw,
                         box_height=bh,
@@ -226,13 +336,8 @@ class TrafficPipeline:
                     existing.box_height = bh
                     if plate_found:
                         existing.plate_found = True
-                        existing.plate_state = plate_state
-                        existing.plate_text = plate_text
-                        existing.plate_confidence = round(plate_conf, 2)
                         existing.plate_width = pw
                         existing.plate_height = ph
-                        if plate_img_name:
-                            existing.plate_image = plate_img_name
                     existing.confidence = round(det.confidence, 2)
                     existing.last_seen = wall_now
 
@@ -378,7 +483,9 @@ class TrafficPipeline:
                 "mode": self.video.mode,
                 "source": str(self.config.video_source),
                 "source_status": self.video.status_message,
-                "fps": self._fps,
+                "fps": self._display_fps,
+                "display_fps": self._display_fps,
+                "inference_fps": self._inference_fps,
                 "gpu": self.use_gpu,
                 "counters": counters,
                 "frame_width": self._frame_size[0],
@@ -399,6 +506,13 @@ class TrafficPipeline:
     def reset(self) -> None:
         with self._lock:
             self._vehicles.clear()
+            self._latest_detections = []
+        while not self._ocr_queue.empty():
+            try:
+                self._ocr_queue.get_nowait()
+                self._ocr_queue.task_done()
+            except queue.Empty:
+                break
         self.ocr.reset()
         self.speed.reset_tracks()
         for p in self.config.plates_dir.glob("plate_*.jpg"):
