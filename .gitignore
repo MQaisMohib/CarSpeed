@@ -5,6 +5,8 @@ __pycache__/
 *.pth
 demo/
 data/plates/
+data/log_plates/
 data/Ultralytics/
+verification/
 .pytest_cache/
 .env
