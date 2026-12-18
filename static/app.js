@@ -2,6 +2,7 @@ const statusDot = document.getElementById("status-dot");
 const sourceBadge = document.getElementById("source-badge");
 const fpsVal = document.getElementById("fps-val");
 const detFpsVal = document.getElementById("det-fps-val");
+const sheetSyncVal = document.getElementById("sheet-sync-val");
 const cntTracked = document.getElementById("cnt-tracked");
 const cntFound = document.getElementById("cnt-found");
 const cntRead = document.getElementById("cnt-read");
@@ -30,6 +31,13 @@ async function refreshStatus() {
     fpsVal.textContent = Number(data.display_fps ?? data.fps ?? 0).toFixed(1);
     detFpsVal.textContent = Number(data.detection_fps ?? 0).toFixed(1);
     sourceBadge.textContent = `${data.mode || "demo"} (${data.source_status})`;
+
+    const sync = data.sheet_sync || {};
+    const syncState = sync.state || "waiting";
+    const lastWrite = sync.last_write ? ` (last write ${sync.last_write})` : "";
+    sheetSyncVal.textContent = `${syncState}${lastWrite}`;
+    sheetSyncVal.style.color =
+      syncState === "OK" ? "#22c55e" : syncState === "locked" ? "#ef4444" : "#facc15";
 
     btnDemo.classList.toggle("active", data.mode === "demo");
     btnCamera.classList.toggle("active", data.mode !== "demo");

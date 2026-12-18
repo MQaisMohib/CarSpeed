@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
@@ -28,6 +29,18 @@ def parse_source(raw: str) -> Union[int, str]:
     if raw.isdigit():
         return int(raw)
     return raw
+
+
+def parse_roi_polygon(raw: Optional[str]) -> List[List[float]]:
+    if not raw or not raw.strip():
+        return []
+    try:
+        pts = json.loads(raw)
+        if isinstance(pts, list) and len(pts) >= 3:
+            return [[float(p[0]), float(p[1])] for p in pts]
+    except Exception:
+        pass
+    return []
 
 
 def resolve_timezone(tz_name: Optional[str] = None) -> Tuple[tzinfo, str]:
@@ -71,7 +84,7 @@ class Config:
     port: int = field(default_factory=lambda: int(os.getenv("PORT", "5000")))
 
     vehicle_model: str = field(
-        default_factory=lambda: os.getenv("VEHICLE_MODEL", "yolov8n.pt")
+        default_factory=lambda: os.getenv("VEHICLE_MODEL", "yolov8m.pt")
     )
     plate_model: str = field(
         default_factory=lambda: os.getenv(
@@ -80,10 +93,16 @@ class Config:
     )
     imgsz: int = field(default_factory=lambda: max(320, int(os.getenv("IMGSZ", "960"))))
     conf_threshold: float = field(
-        default_factory=lambda: float(os.getenv("CONF_THRESHOLD", "0.35"))
+        default_factory=lambda: float(os.getenv("CONF_THRESHOLD", "0.4"))
+    )
+    iou_threshold: float = field(
+        default_factory=lambda: float(os.getenv("IOU_THRESHOLD", "0.5"))
     )
     plate_conf_threshold: float = field(
         default_factory=lambda: float(os.getenv("PLATE_CONF_THRESHOLD", "0.15"))
+    )
+    roi_polygon: List[List[float]] = field(
+        default_factory=lambda: parse_roi_polygon(os.getenv("ROI_POLYGON"))
     )
 
     ocr_languages: List[str] = field(
@@ -96,6 +115,14 @@ class Config:
     use_gpu: str = field(default_factory=lambda: os.getenv("USE_GPU", "auto").lower())
     process_width: int = field(
         default_factory=lambda: max(320, int(os.getenv("PROCESS_WIDTH", "1280")))
+    )
+
+    onedrive_xlsx_path: Optional[Path] = field(
+        default_factory=lambda: (
+            Path(os.getenv("ONEDRIVE_XLSX_PATH", "").strip())
+            if os.getenv("ONEDRIVE_XLSX_PATH", "").strip()
+            else None
+        )
     )
 
     timezone: str = field(default_factory=lambda: os.getenv("TIMEZONE", "").strip())
